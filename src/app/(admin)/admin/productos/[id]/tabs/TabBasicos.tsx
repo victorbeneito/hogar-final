@@ -1,6 +1,6 @@
 "use client";
 import { useState, useRef } from "react";
-import { X, Upload, Star, Link, FolderOpen } from "lucide-react";
+import { X, Upload, Star, Link, FolderOpen, ChevronLeft, ChevronRight } from "lucide-react";
 import RichTextEditor from "@/components/admin/RichTextEditor";
 import CategoriaSelectorArbol from "@/components/admin/CategoriaSelectorArbol";
 
@@ -16,8 +16,26 @@ type Props = {
   data: Record<string, any>;
 };
 
+/**
+ * La portada es siempre la primera foto. La ficha del producto ordena por `orden` y
+ * usa la primera como foto principal (y og:image), mientras que los listados usan
+ * `esPortada`; si no coinciden, la tienda enseña una foto distinta en cada sitio.
+ */
+function normalizar(lista: Imagen[]): Imagen[] {
+  return lista.map((img, i) => ({ ...img, orden: i, esPortada: i === 0 }));
+}
+
+/** Al abrir el producto, la portada elegida antes se coloca la primera. */
+function ordenInicial(lista: Imagen[]): Imagen[] {
+  const idx = lista.findIndex((img) => img.esPortada);
+  if (idx <= 0) return lista;
+  return [lista[idx], ...lista.filter((_, i) => i !== idx)];
+}
+
 export default function TabBasicos({ producto, categorias, marcas, onChange, data }: Props) {
-  const [imagenes, setImagenes] = useState<Imagen[]>(data.imagenes ?? []);
+  const [imagenes, setImagenes] = useState<Imagen[]>(() => ordenInicial(data.imagenes ?? []));
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [overIdx, setOverIdx] = useState<number | null>(null);
   const [showImageModal, setShowImageModal] = useState(false);
   const [urlInput, setUrlInput] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -57,18 +75,31 @@ export default function TabBasicos({ producto, categorias, marcas, onChange, dat
     }
   }
 
-  function removeImagen(idx: number) {
-    const nuevas = imagenes.filter((_, i) => i !== idx).map((img, i) => ({ ...img, orden: i }));
-    // Si se elimina la portada, la primera pasa a serlo
-    if (imagenes[idx].esPortada && nuevas.length > 0) nuevas[0].esPortada = true;
+  function guardarImagenes(lista: Imagen[]) {
+    const nuevas = normalizar(lista);
     setImagenes(nuevas);
     onChange("imagenes", nuevas);
   }
 
+  function moverImagen(desde: number, hasta: number) {
+    if (desde === hasta || desde < 0 || hasta < 0 || desde >= imagenes.length || hasta >= imagenes.length) return;
+    const lista = [...imagenes];
+    const [movida] = lista.splice(desde, 1);
+    lista.splice(hasta, 0, movida);
+    guardarImagenes(lista);
+  }
+
+  function removeImagen(idx: number) {
+    guardarImagenes(imagenes.filter((_, i) => i !== idx));
+  }
+
   function setPortada(idx: number) {
-    const nuevas = imagenes.map((img, i) => ({ ...img, esPortada: i === idx }));
-    setImagenes(nuevas);
-    onChange("imagenes", nuevas);
+    moverImagen(idx, 0);
+  }
+
+  function terminarArrastre() {
+    setDragIdx(null);
+    setOverIdx(null);
   }
 
   return (
@@ -152,24 +183,68 @@ export default function TabBasicos({ producto, categorias, marcas, onChange, dat
           <h3 className="text-sm font-semibold text-gray-700 mb-3">Imágenes del producto</h3>
           <div className="grid grid-cols-3 gap-2 mb-3">
             {imagenes.map((img, idx) => (
-              <div key={idx} className="relative group aspect-square rounded-lg overflow-hidden border border-gray-200 bg-white">
-                <img src={img.url} alt="" className="w-full h-full object-cover" />
+              <div
+                key={idx}
+                draggable
+                onDragStart={(e) => {
+                  setDragIdx(idx);
+                  e.dataTransfer.effectAllowed = "move";
+                  // Firefox no inicia el arrastre si no hay datos.
+                  e.dataTransfer.setData("text/plain", String(idx));
+                }}
+                onDragOver={(e) => {
+                  if (dragIdx === null) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (overIdx !== idx) setOverIdx(idx);
+                }}
+                onDragLeave={() => { if (overIdx === idx) setOverIdx(null); }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dragIdx !== null) moverImagen(dragIdx, idx);
+                  terminarArrastre();
+                }}
+                onDragEnd={terminarArrastre}
+                title="Arrastra para cambiar el orden"
+                className={`relative group aspect-square rounded-lg overflow-hidden border bg-white cursor-grab active:cursor-grabbing transition
+                  ${dragIdx === idx ? "opacity-40" : ""}
+                  ${overIdx === idx && dragIdx !== idx ? "border-blue-500 ring-2 ring-blue-400" : "border-gray-200"}`}
+              >
+                <img src={img.url} alt="" draggable={false} className="w-full h-full object-cover pointer-events-none" />
+                <span className="absolute bottom-1 right-1 bg-black/60 text-white text-[10px] leading-none px-1 py-0.5 rounded">
+                  {idx + 1}
+                </span>
                 {img.esPortada && (
                   <span className="absolute top-1 left-1 bg-yellow-400 text-xs text-white px-1 rounded flex items-center gap-0.5">
                     <Star size={10} /> Portada
                   </span>
                 )}
-                <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center gap-1">
-                  {!img.esPortada && (
-                    <button type="button" onClick={() => setPortada(idx)}
-                      className="text-white text-xs bg-yellow-500 rounded px-1.5 py-0.5 hover:bg-yellow-600">
-                      Portada
+                <div className={`absolute inset-0 bg-black/40 opacity-0 transition flex flex-col items-center justify-center gap-1
+                  ${dragIdx === null ? "group-hover:opacity-100" : ""}`}>
+                  <div className="flex items-center gap-1">
+                    {!img.esPortada && (
+                      <button type="button" onClick={() => setPortada(idx)}
+                        className="text-white text-xs bg-yellow-500 rounded px-1.5 py-0.5 hover:bg-yellow-600">
+                        Portada
+                      </button>
+                    )}
+                    <button type="button" onClick={() => removeImagen(idx)}
+                      className="text-white bg-red-500 rounded p-1 hover:bg-red-600">
+                      <X size={12} />
                     </button>
-                  )}
-                  <button type="button" onClick={() => removeImagen(idx)}
-                    className="text-white bg-red-500 rounded p-1 hover:bg-red-600">
-                    <X size={12} />
-                  </button>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button type="button" onClick={() => moverImagen(idx, idx - 1)} disabled={idx === 0}
+                      aria-label="Mover a la izquierda"
+                      className="text-gray-700 bg-white rounded p-0.5 hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed">
+                      <ChevronLeft size={14} />
+                    </button>
+                    <button type="button" onClick={() => moverImagen(idx, idx + 1)} disabled={idx === imagenes.length - 1}
+                      aria-label="Mover a la derecha"
+                      className="text-gray-700 bg-white rounded p-0.5 hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed">
+                      <ChevronRight size={14} />
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}
@@ -180,7 +255,9 @@ export default function TabBasicos({ producto, categorias, marcas, onChange, dat
               <span className="text-xs">Añadir</span>
             </button>
           </div>
-          <p className="text-xs text-gray-400">La primera imagen es la portada. Pulsa "Portada" para cambiarla.</p>
+          <p className="text-xs text-gray-400">
+            Arrastra las fotos para ordenarlas: así salen en la ficha del producto. La primera es la portada.
+          </p>
         </div>
 
         {/* Modal añadir imagen */}

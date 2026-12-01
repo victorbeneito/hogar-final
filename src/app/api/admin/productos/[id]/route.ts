@@ -171,7 +171,8 @@ if (!Number.isInteger(id)) {
               productoId: id,
               url:        img.url,
               esPortada:  img.esPortada ?? i === 0,
-              orden:      img.orden     ?? i,
+              // El orden es el de la lista que manda el formulario (arrastrar y soltar).
+              orden:      i,
             })),
           });
         }
