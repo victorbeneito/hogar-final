@@ -472,6 +472,10 @@ model variante {
   producto         producto           @relation(fields: [productoId], references: [id], onDelete: Cascade, map: "Variante_productoId_fkey")
   varianteatributo varianteatributo[]
 
+  // La referencia identifica la combinación dentro de su producto: el importador
+  // diario actualiza por ella. Productos distintos sí pueden compartir numeración.
+  // En producción se crea con scripts/2026-12-variante-referencia-unica.sql.
+  @@unique([productoId, referencia], map: "Variante_productoId_referencia_key")
   @@index([productoId], map: "Variante_productoId_idx")
 }
 

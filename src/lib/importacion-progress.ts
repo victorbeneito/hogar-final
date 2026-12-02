@@ -12,6 +12,10 @@ export type ImportJobCounts = {
   deleted: number;
   skipped: number;
   failed: number;
+  /** Solo combinaciones: filas que ya estaban igual y no se escribieron */
+  unchanged?: number;
+  /** Solo combinaciones: filas con aviso (no cuentan como fallidas) */
+  warnings?: number;
 };
 
 export type ImportJobErrorItem = {
@@ -29,6 +33,14 @@ export type ImportJobResult = {
   skipped: number;
   failed: number;
   errors: ImportJobErrorItem[];
+  /** Combinaciones: desglose de la importación */
+  created?: number;
+  unchanged?: number;
+  /** Combinaciones, prevalidación: lo que haría la importación real */
+  wouldCreate?: number;
+  wouldUpdate?: number;
+  wouldDelete?: number;
+  warnings?: ImportJobErrorItem[];
 };
 
 export type ImportJobPayload = {
@@ -64,6 +76,7 @@ type JobFiles = {
   statePath: string;
   payloadPath: string;
   errorsPath: string;
+  warningsPath: string;
 };
 
 type GlobalJobStore = typeof globalThis & {
@@ -92,6 +105,7 @@ function getJobFiles(jobId: string): JobFiles {
     statePath: `${prefix}.state.json`,
     payloadPath: `${prefix}.payload.json`,
     errorsPath: `${prefix}.errors.ndjson`,
+    warningsPath: `${prefix}.warnings.ndjson`,
   };
 }
 
@@ -114,7 +128,7 @@ function appendLine(filePath: string, value: any) {
 
 function deleteJobFiles(jobId: string) {
   const files = getJobFiles(jobId);
-  for (const filePath of [files.statePath, files.payloadPath, files.errorsPath]) {
+  for (const filePath of [files.statePath, files.payloadPath, files.errorsPath, files.warningsPath]) {
     try {
       if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
     } catch {
@@ -217,12 +231,24 @@ export function appendImportJobError(jobId: string, errorItem: ImportJobErrorIte
   appendLine(getJobFiles(jobId).errorsPath, errorItem);
 }
 
+export function appendImportJobWarning(jobId: string, warningItem: ImportJobErrorItem) {
+  cleanupJobs();
+  appendLine(getJobFiles(jobId).warningsPath, warningItem);
+}
+
 export function readImportJobErrors(jobId: string) {
-  const files = getJobFiles(jobId);
-  if (!fs.existsSync(files.errorsPath)) return [] as ImportJobErrorItem[];
+  return readNdjson(getJobFiles(jobId).errorsPath);
+}
+
+export function readImportJobWarnings(jobId: string) {
+  return readNdjson(getJobFiles(jobId).warningsPath);
+}
+
+function readNdjson(filePath: string) {
+  if (!fs.existsSync(filePath)) return [] as ImportJobErrorItem[];
 
   const lines = fs
-    .readFileSync(files.errorsPath, "utf8")
+    .readFileSync(filePath, "utf8")
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
@@ -269,11 +295,13 @@ export function markImportJobPaused(jobId: string, message = "Importación pausa
   });
 }
 
-export function completeImportJob(jobId: string, resultWithoutErrors: Omit<ImportJobResult, "errors">) {
+export function completeImportJob(jobId: string, resultWithoutErrors: Omit<ImportJobResult, "errors" | "warnings">) {
   const errors = readImportJobErrors(jobId);
+  const warnings = readImportJobWarnings(jobId);
   const result: ImportJobResult = {
     ...resultWithoutErrors,
     errors,
+    ...(warnings.length ? { warnings } : {}),
   };
 
   return updateImportJob(jobId, {
@@ -329,6 +357,7 @@ export function serializeImportJob(job: ImportJobState) {
     ...job,
     mode: payload?.mode ?? "import",
     errors: job.status === "completed" || job.status === "failed" || job.status === "paused" ? readImportJobErrors(job.id) : [],
+    warnings: job.status === "completed" || job.status === "failed" || job.status === "paused" ? readImportJobWarnings(job.id) : [],
     stalledSeconds,
     stalled: job.status === "running" && stalledSeconds >= 20,
     progress: job.total > 0 ? Math.min(100, Math.round((job.current / job.total) * 100)) : 0,

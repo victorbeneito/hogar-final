@@ -1,8 +1,119 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { canEdit } from "@/lib/adminAuth";
+import {
+  cargarIndiceValoresAtributo,
+  claveBD,
+  mismosIds,
+  normalizarReferencia,
+  resolverValoresAtributo,
+  sincronizarEnlaces,
+  type IndiceValoresAtributo,
+} from "@/lib/variantes";
 
 type Params = { params: Promise<{ id: string }> };
+
+type VarianteFormulario = Record<string, any>;
+
+/** Datos de una variante tal como llegan del formulario (mismas conversiones que antes). */
+function datosVariante(v: VarianteFormulario) {
+  const precioExtra = v.precio_extra ? parseFloat(v.precio_extra) : 0;
+  const stock = v.stock ? parseInt(v.stock) : 0;
+  return {
+    color:            v.color            ?? null,
+    imagenMuestra:    v.imagenMuestra    ?? null,
+    imagen:           v.imagen           ?? null,
+    imagenesVariante: v.imagenesVariante ?? null,
+    tamano:           v.tamano           ?? null,
+    tirador:          v.tirador          ?? null,
+    precio_extra:     parseFloat((Number.isFinite(precioExtra) ? precioExtra : 0).toFixed(2)),
+    stock:            Number.isFinite(stock) ? stock : 0,
+    referencia:       normalizarReferencia(v.referencia),
+  };
+}
+
+/** Primera referencia que se repite entre las combinaciones del formulario (índice único productoId + referencia). */
+function referenciaRepetida(variantes: VarianteFormulario[]) {
+  const vistas = new Set<string>();
+  for (const v of variantes) {
+    const ref = normalizarReferencia(v.referencia);
+    if (!ref) continue;
+    const clave = claveBD(ref);
+    if (vistas.has(clave)) return ref;
+    vistas.add(clave);
+  }
+  return null;
+}
+
+const tokensAtributo = (d: { color: string | null; tamano: string | null; tirador: string | null }) =>
+  [d.color, d.tamano, d.tirador].map((t) => String(t ?? "").trim()).filter(Boolean);
+
+async function sincronizarVariantesProducto(
+  tx: any,
+  productoId: number,
+  variantes: VarianteFormulario[],
+  indice: IndiceValoresAtributo | null
+) {
+  const actuales: any[] = await tx.variante.findMany({
+    where: { productoId },
+    select: {
+      id: true, referencia: true, stock: true, imagen: true, color: true, imagenMuestra: true,
+      imagenesVariante: true, precio_extra: true, tamano: true, tirador: true,
+      varianteatributo: { select: { atributoValorId: true } },
+    },
+  });
+  const porId = new Map(actuales.map((v) => [v.id, v]));
+
+  // Las que traen un id de este producto se actualizan; el resto son nuevas.
+  const conservadas = new Set<number>();
+  const actualizar: { actual: any; datos: ReturnType<typeof datosVariante> }[] = [];
+  const crear: ReturnType<typeof datosVariante>[] = [];
+  for (const v of variantes) {
+    const vid = Number(v.id);
+    if (porId.has(vid) && !conservadas.has(vid)) {
+      conservadas.add(vid);
+      actualizar.push({ actual: porId.get(vid), datos: datosVariante(v) });
+    } else {
+      crear.push(datosVariante(v));
+    }
+  }
+
+  // 1. Borrar solo las que se han quitado en el formulario
+  const quitar = actuales.filter((v) => !conservadas.has(v.id)).map((v) => v.id);
+  if (quitar.length) await tx.variante.deleteMany({ where: { id: { in: quitar } } });
+
+  // 2. Liberar antes las referencias que cambian, por si dos combinaciones se intercambian la referencia
+  const cambianRef = actualizar.filter(({ actual, datos }) => datos.referencia !== actual.referencia).map(({ actual }) => actual.id);
+  if (cambianRef.length) await tx.variante.updateMany({ where: { id: { in: cambianRef } }, data: { referencia: null } });
+
+  // 3. Actualizar solo las que cambian
+  for (const { actual, datos } of actualizar) {
+    const cambios: Record<string, any> = {};
+    for (const [campo, valor] of Object.entries(datos)) {
+      const previo = campo === "precio_extra" ? parseFloat(Number(actual.precio_extra ?? 0).toFixed(2)) : actual[campo];
+      if (valor !== previo || (campo === "referencia" && cambianRef.includes(actual.id))) cambios[campo] = valor;
+    }
+    if (Object.keys(cambios).length) await tx.variante.update({ where: { id: actual.id }, data: cambios });
+
+    // Enlaces con atributos: se cambian los que correspondían a los textos viejos por los de los nuevos
+    if (indice && ["color", "tamano", "tirador"].some((c) => c in cambios)) {
+      const enlacesActuales: number[] = actual.varianteatributo.map((va: any) => va.atributoValorId);
+      const viejos = new Set(resolverValoresAtributo(tokensAtributo(actual), indice).valores.map((v) => v.id));
+      const nuevos = resolverValoresAtributo(tokensAtributo(datos), indice).valores.map((v) => v.id);
+      const deseados = [...new Set([...enlacesActuales.filter((idValor) => !viejos.has(idValor)), ...nuevos])];
+      if (!mismosIds(enlacesActuales, deseados)) await sincronizarEnlaces(tx, actual.id, enlacesActuales, deseados);
+    }
+  }
+
+  // 4. Crear las nuevas, con sus enlaces a atributos (antes se creaban sin ellos)
+  for (const datos of crear) {
+    const creada = await tx.variante.create({ data: { productoId, ...datos }, select: { id: true } });
+    if (indice) {
+      const enlaces = resolverValoresAtributo(tokensAtributo(datos), indice).valores.map((v) => v.id);
+      if (enlaces.length) await sincronizarEnlaces(tx, creada.id, [], enlaces);
+    }
+  }
+}
 
 
 // ── GET — carga producto completo ─────────────────────────────────
@@ -90,6 +201,16 @@ if (!Number.isInteger(id)) {
   if (!campos.referencia) {
     return NextResponse.json({ error: "La referencia es obligatoria" }, { status: 400 });
   }
+  if (Array.isArray(variantes)) {
+    const repetida = referenciaRepetida(variantes);
+    if (repetida) {
+      return NextResponse.json(
+        { error: `La referencia «${repetida}» está repetida en las combinaciones de este producto. Cada combinación necesita una referencia distinta (o dejarla vacía).` },
+        { status: 400 }
+      );
+    }
+  }
+
   const reglaImpuestoDefault = await prisma.reglaimpuesto.findFirst({
     where: {
       OR: [
@@ -98,6 +219,10 @@ if (!Number.isInteger(id)) {
       ],
     },
   });
+
+  const indiceAtributos = Array.isArray(variantes) && variantes.length > 0
+    ? await cargarIndiceValoresAtributo(prisma)
+    : null;
 
   try {
     const producto = await prisma.$transaction(async (tx) => {
@@ -178,38 +303,11 @@ if (!Number.isInteger(id)) {
         }
       }
 
-      // 4. Sincronizar variantes - Siempre eliminar las viejas si se envía el campo
+      // 4. Sincronizar variantes por id: se actualizan en su sitio, se crean las nuevas y
+      //    solo se borran las que se han quitado en el formulario. Antes se borraban todas
+      //    y se creaban de nuevo, y los pedidos perdían el enlace a su variante.
       if (Array.isArray(variantes)) {
-        console.log(`Eliminando variantes del producto ${id}...`);
-        const deletedCount = await tx.variante.deleteMany({ where: { productoId: id } });
-        console.log(`Variantes eliminadas: ${deletedCount.count}`);
-
-        // Crear nuevas variantes solo si hay elementos en el array
-        if (variantes.length > 0) {
-          console.log(`Creando ${variantes.length} nuevas variantes...`);
-          await tx.variante.createMany({
-            data: variantes.map((v: any) => {
-              const precioExtra = v.precio_extra ? parseFloat(v.precio_extra) : 0;
-              return {
-                productoId:    id,
-                color:         v.color         ?? null,
-                imagenMuestra: v.imagenMuestra ?? null,
-                imagen:        v.imagen        ?? null,
-                imagenesVariante: v.imagenesVariante ?? null,
-                tamano:        v.tamano        ?? null,
-                tirador:       v.tirador       ?? null,
-                precio_extra:  parseFloat(precioExtra.toFixed(2)),
-                stock:         v.stock         ? parseInt(v.stock)          : 0,
-                referencia:    v.referencia    ?? null,
-              };
-            }),
-          });
-          console.log(`${variantes.length} variantes creadas`);
-        } else {
-          console.log("Array de variantes está vacío, no se crean nuevas");
-        }
-      } else {
-        console.log("variantes no es un array, no se modifican variantes");
+        await sincronizarVariantesProducto(tx, id, variantes, indiceAtributos);
       }
 
       return tx.producto.findUnique({
@@ -217,7 +315,7 @@ if (!Number.isInteger(id)) {
         // ✅ CORREGIDO: nombres de relaciones en minúsculas
         include: { productoimagen: true, variante: true },
       });
-    });
+    }, { maxWait: 10_000, timeout: 60_000 });
 
     return NextResponse.json(producto);
   } catch (error) {

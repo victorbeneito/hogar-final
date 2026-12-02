@@ -854,9 +854,11 @@ export default function AdminImportarPage() {
                 <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-gray-600">
                   <span>Creados: {importJob.counts?.created ?? 0}</span>
                   <span>Actualizados: {importJob.counts?.updated ?? 0}</span>
+                  {typeof importJob.counts?.unchanged === "number" && <span>Sin cambios: {importJob.counts.unchanged}</span>}
                   <span>Eliminados: {importJob.counts?.deleted ?? 0}</span>
                   <span>Omitidos: {importJob.counts?.skipped ?? 0}</span>
                   <span>Errores: {importJob.counts?.failed ?? 0}</span>
+                  {(importJob.counts?.warnings ?? 0) > 0 && <span className="text-amber-700">Avisos: {importJob.counts.warnings}</span>}
                   <span>Inactividad: {formatImportJobTime(importJob)}</span>
                   {importJob.stalled && <span className="font-semibold text-red-600">Sin avance detectado</span>}
                 </div>
@@ -1221,10 +1223,34 @@ export default function AdminImportarPage() {
                       {isValidationJob ? "Filas verificadas" : "Procesadas"}: {result.imported ?? 0} · Fallidas: {result.failed ?? 0}
                       {typeof result.skipped === "number" ? ` · Omitidas: ${result.skipped}` : ""}
                     </p>
+                    {isValidationJob && typeof result.wouldCreate === "number" && (
+                      <p className="mt-1">
+                        Se crearían: {result.wouldCreate} · Se actualizarían: {result.wouldUpdate ?? 0} · Sin cambios: {result.unchanged ?? 0}
+                        {(result.wouldDelete ?? 0) > 0 ? ` · Se eliminarían: ${result.wouldDelete}` : ""}
+                      </p>
+                    )}
+                    {!isValidationJob && typeof result.unchanged === "number" && (
+                      <p className="mt-1">
+                        Creados: {result.created ?? 0} · Actualizados: {result.updated ?? 0} · Sin cambios: {result.unchanged} · Eliminados: {result.deleted ?? 0}
+                      </p>
+                    )}
                     {isValidationJob && (result.failed > 0 || result.skipped > 0) && (
                       <p className="text-xs mt-1 text-amber-700">Corrige estas filas antes de lanzar la importación real.</p>
                     )}
                   </div>
+
+                  {Array.isArray(result.warnings) && result.warnings.length > 0 && (
+                    <div className="rounded-xl border border-sky-200 bg-white/80 p-3 text-xs text-sky-900">
+                      <p className="font-semibold mb-2">Avisos ({result.warnings.length}) — no impiden importar</p>
+                      <ul className="space-y-1 list-disc pl-5 max-h-44 overflow-auto">
+                        {result.warnings.map((item: { row: number; error: string }) => (
+                          <li key={`${item.row}-${item.error}`}>
+                            Fila {item.row}: {item.error}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
                   {Array.isArray(result.errors) && result.errors.length > 0 && (
                     <div className="rounded-xl border border-amber-200 bg-white/80 p-3 text-xs text-amber-900">
@@ -1526,6 +1552,9 @@ export default function AdminImportarPage() {
                           <div className="flex flex-wrap gap-3 text-xs">
                             <span className="text-green-700">✓ Creados: {job.counts?.created ?? 0}</span>
                             <span className="text-blue-700">↑ Actualizados: {job.counts?.updated ?? 0}</span>
+                            {typeof job.counts?.unchanged === "number" && (
+                              <span className="text-gray-600">= Sin cambios: {job.counts.unchanged}</span>
+                            )}
                             <span className="text-gray-600">↗ Total: {job.total ?? 0}</span>
                             {(job.counts?.failed ?? 0) > 0 && (
                               <span className="text-red-600 font-semibold">✗ Errores: {job.counts?.failed ?? 0}</span>

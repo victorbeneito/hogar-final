@@ -4,8 +4,10 @@ import { canEdit } from "@/lib/adminAuth";
 import bcrypt from "bcryptjs";
 import { buildFallbackNif, isPlausibleClientNif, normalizeClientNif } from "@/lib/clientNif";
 import { resolveAtributoTipo } from "@/lib/atributoTipo";
+import { aplicarLote, mensajeErrorLote, planificarCombinaciones, type FilaPlan } from "@/lib/importCombinaciones";
 import {
   appendImportJobError,
+  appendImportJobWarning,
   appendRowsToJob,
   activateImportJob,
   completeImportJob,
@@ -116,23 +118,6 @@ function splitList(value: any) {
     .split(/[|;\n,]/g)
     .map((part) => part.trim())
     .filter(Boolean);
-}
-
-function getCombinationTokens(row: ImportRow) {
-  const explicit = splitList(row.atributos || row.attributeValues || row.atributoValores);
-  const source = explicit.length ? explicit : [row.color, row.tamano, row.tirador].map((value) => normalizeText(value)).filter(Boolean);
-  const unique: string[] = [];
-  const seen = new Set<string>();
-
-  for (const token of source) {
-    const clean = normalizeText(token);
-    const key = clean.toLowerCase();
-    if (!clean || seen.has(key)) continue;
-    seen.add(key);
-    unique.push(clean);
-  }
-
-  return unique;
 }
 
 function toSlug(texto: string) {
@@ -346,57 +331,8 @@ async function validateImportRow(tipo: ImportType, row: ImportRow, accion: Impor
     }
   }
 
-  if (tipo === "combinaciones") {
-    const productKey = normalizeText(row.productoReferencia);
-    if (!productKey) {
-      errors.push("Falta productoReferencia");
-    } else {
-      const producto = await prisma.producto.findFirst({
-        where: { referencia: productKey },
-      });
-      if (!producto) errors.push(`No existe el producto: ${productKey}`);
-    }
-
-    if (accion === "delete") {
-      const referencia = normalizeText(row.referencia);
-      if (!referencia) {
-        errors.push("Falta referencia");
-      } else if (!productKey) {
-        errors.push("Falta productoReferencia");
-      } else {
-        const producto = await prisma.producto.findFirst({ where: { referencia: productKey }, select: { id: true } });
-        const variante = producto
-          ? await prisma.variante.findFirst({ where: { productoId: producto.id, referencia } })
-          : null;
-        if (!variante) errors.push(`No existe la combinación: ${productKey} / ${referencia}`);
-      }
-      return errors;
-    }
-
-    const atributos = getCombinationTokens(row);
-    for (const token of atributos) {
-      const atributoValorId = Number(token);
-      if (Number.isInteger(atributoValorId)) {
-        const valor = await prisma.atributovalor.findUnique({ where: { id: atributoValorId } });
-        if (!valor) errors.push(`No existe el valor de atributo con id ${atributoValorId}`);
-        continue;
-      }
-
-      const encontrado = await prisma.atributovalor.findFirst({ where: { valor: token } });
-      if (!encontrado) errors.push(`No existe el valor de atributo: ${token}`);
-    }
-  }
-
+  // Las combinaciones no pasan por aquí: se validan todas a la vez en planificarCombinaciones.
   return errors;
-}
-
-function isMissingProductCombinationWarning(tipo: ImportType, accion: ImportAction, validationErrors: string[]) {
-  return (
-    tipo === "combinaciones" &&
-    accion !== "delete" &&
-    validationErrors.length === 1 &&
-    validationErrors[0].startsWith("No existe el producto:")
-  );
 }
 
 async function upsertCategoria(row: ImportRow) {
@@ -1091,94 +1027,143 @@ async function deleteProducto(row: ImportRow) {
   await prisma.producto.delete({ where: { id: producto.id } });
 }
 
-async function upsertCombinacion(row: ImportRow, productosYaProcesados: Set<number>) {
-  const productKey = normalizeText(row.productoReferencia);
-  if (!productKey) throw new Error("Falta productoReferencia");
+// Filas por transacción al importar combinaciones: si un lote falla, se revierte entero.
+const LOTE_COMBINACIONES = 200;
 
-  const producto = await prisma.producto.findFirst({
-    where: { referencia: productKey },
-    select: { id: true },
+/**
+ * Combinaciones: upsert por productoReferencia + referencia (ver src/lib/importCombinaciones.ts).
+ * Primero se planifican todas las filas de una vez (eso es la prevalidación) y después
+ * se escriben solo las que cambian, por lotes dentro de una transacción.
+ */
+async function runCombinacionesJob(jobId: string) {
+  const job = getImportJob(jobId);
+  const payload = getImportJobPayload(jobId);
+  if (!job) throw new Error("No se encontró el trabajo de importación");
+  if (!payload) throw new Error("No se encontró el payload de importación");
+
+  const rows = payload.rows as ImportRow[];
+  const sourceRows = payload.sourceRows as ImportRow[];
+  const mode = payload.mode === "validate" ? "validate" : "import";
+  const verbo = mode === "validate" ? "Prevalidando" : "Importando";
+  const startIndex = Math.max(0, Math.min(job.current || 0, rows.length));
+
+  if (!rows.length) throw new Error("No hay filas para importar");
+
+  const counts = {
+    created: job.counts.created,
+    updated: job.counts.updated,
+    deleted: job.counts.deleted,
+    skipped: job.counts.skipped,
+    failed: job.counts.failed,
+    unchanged: job.counts.unchanged ?? 0,
+    warnings: job.counts.warnings ?? 0,
+  };
+
+  updateImportJob(jobId, {
+    status: "running",
+    phase: `${verbo} combinaciones`,
+    current: startIndex,
+    total: rows.length,
+    currentLabel: "",
+    message: `Analizando ${rows.length} filas`,
+    counts,
   });
 
-  if (!producto) throw new Error(`No existe el producto: ${productKey}`);
+  const plan = await planificarCombinaciones(prisma, rows);
 
-  // La primera vez que procesamos combinaciones de este producto, borramos todas las viejas
-  if (!productosYaProcesados.has(producto.id)) {
-    await prisma.variante.deleteMany({ where: { productoId: producto.id } });
-    productosYaProcesados.add(producto.id);
+  const registrar = (p: FilaPlan, errorExtra?: string) => {
+    const row = rows[p.index];
+    const base = {
+      row: p.index + 1,
+      data: sanitizeRowForReport(row),
+      sourceRow: sanitizeRowForReport(sourceRows[p.index] ?? row),
+    };
+    const errores = errorExtra ? [errorExtra] : p.errores;
+    if (errores.length) appendImportJobError(jobId, { ...base, error: errores.join(" · ") });
+    if (!errorExtra) for (const aviso of p.avisos) appendImportJobWarning(jobId, { ...base, error: `Aviso: ${aviso}` });
+  };
+
+  if (mode === "validate") {
+    plan.forEach((p) => registrar(p));
+    const cuantas = (accion: FilaPlan["accion"]) => plan.filter((p) => p.accion === accion).length;
+    const failed = cuantas("error");
+    updateImportJob(jobId, {
+      current: rows.length,
+      currentLabel: "",
+      message: `Verificadas ${rows.length}/${rows.length}`,
+      counts: { ...counts, failed, warnings: plan.filter((p) => p.avisos.length).length },
+    });
+    const result = {
+      ok: failed === 0,
+      imported: rows.length,
+      updated: 0,
+      deleted: 0,
+      skipped: 0,
+      failed,
+      wouldCreate: cuantas("crear"),
+      wouldUpdate: cuantas("actualizar"),
+      wouldDelete: cuantas("eliminar"),
+      unchanged: cuantas("sinCambios"),
+    };
+    completeImportJob(jobId, result);
+    return result;
   }
 
-  const referencia = normalizeText(row.referencia) || null;
+  for (let inicio = startIndex; inicio < rows.length; inicio += LOTE_COMBINACIONES) {
+    const liveJob = getImportJob(jobId);
+    if (!liveJob || liveJob.status === "paused") {
+      markImportJobPaused(jobId);
+      return { paused: true, current: inicio };
+    }
 
-  // Crear la nueva variante (sin upsert, siempre crear)
-  const varianteCoreData = { productoId: producto.id, referencia };
+    const lote = plan.slice(inicio, inicio + LOTE_COMBINACIONES);
+    const fin = inicio + lote.length;
+    updateImportJob(jobId, {
+      current: inicio,
+      currentLabel: describeImportRow("combinaciones", rows[inicio], inicio),
+      message: `Filas ${inicio + 1}-${fin}/${rows.length}`,
+    });
 
-  // Optional fields: only included if mapped (present in row)
-  const varianteOptional: Record<string, any> = {};
-  if ("stock" in row) varianteOptional.stock = parseNumber(row.stock, 0);
-  if ("imagen" in row) varianteOptional.imagen = row.imagen ? normalizeText(row.imagen) : null;
-  if ("color" in row) varianteOptional.color = row.color ? normalizeText(row.color) : null;
-  if ("imagenMuestra" in row) varianteOptional.imagenMuestra = row.imagenMuestra ? normalizeText(row.imagenMuestra) : null;
-  if ("imagenesVariante" in row) varianteOptional.imagenesVariante = row.imagenesVariante ? normalizeText(row.imagenesVariante) : null;
-  if ("precio_extra" in row) {
-    const rawExtra = row.precio_extra !== "" ? parseNumber(row.precio_extra, 0) : 0;
-    varianteOptional.precio_extra = parseFloat(rawExtra.toFixed(2));
-  }
-  if ("tamano" in row) varianteOptional.tamano = row.tamano ? normalizeText(row.tamano) : null;
-  if ("tirador" in row) varianteOptional.tirador = row.tirador ? normalizeText(row.tirador) : null;
+    lote.forEach((p) => registrar(p));
+    counts.warnings += lote.filter((p) => p.avisos.length).length;
 
-  const varianteCreateDefaults = { stock: 0, imagen: null, color: null, imagenMuestra: null, imagenesVariante: null, precio_extra: 0, tamano: null, tirador: null };
-
-  const varianteData = { ...varianteCreateDefaults, ...varianteCoreData, ...varianteOptional };
-
-  const variante = await prisma.variante.create({ data: varianteData });
-
-  const atributos = getCombinationTokens(row);
-  if (atributos.length) {
-    const uniqueAttributeValueIds = new Set<number>();
-
-    for (const token of atributos) {
-      const atributoValorId = Number(token);
-      if (Number.isInteger(atributoValorId)) {
-        uniqueAttributeValueIds.add(atributoValorId);
-        continue;
+    try {
+      await aplicarLote(prisma, lote);
+      for (const p of lote) {
+        if (p.accion === "crear") counts.created += 1;
+        else if (p.accion === "actualizar") counts.updated += 1;
+        else if (p.accion === "eliminar") counts.deleted += 1;
+        else if (p.accion === "sinCambios") counts.unchanged += 1;
+        else counts.failed += 1;
       }
-
-      const encontrado = await prisma.atributovalor.findFirst({ where: { valor: token } });
-      if (encontrado) {
-        uniqueAttributeValueIds.add(encontrado.id);
+    } catch (error: any) {
+      // La transacción se ha revertido: ninguna fila del lote se ha escrito.
+      const motivo = `Lote de filas ${inicio + 1}-${fin} revertido, no se ha escrito nada: ${mensajeErrorLote(error)}`;
+      for (const p of lote) {
+        if (p.accion === "error") counts.failed += 1;
+        else if (p.accion === "sinCambios") counts.unchanged += 1;
+        else {
+          counts.failed += 1;
+          registrar(p, motivo);
+        }
       }
     }
 
-    for (const atributoValorId of uniqueAttributeValueIds) {
-      await prisma.varianteatributo.create({ data: { varianteId: variante.id, atributoValorId } });
-    }
+    updateImportJob(jobId, { current: fin, counts, message: `Procesadas ${fin}/${rows.length}` });
   }
 
-  return variante;
-}
-
-async function deleteCombinacion(row: ImportRow) {
-  const productKey = normalizeText(row.productoReferencia);
-  const referencia = normalizeText(row.referencia);
-  if (!productKey) throw new Error("Falta productoReferencia");
-  if (!referencia) throw new Error("Falta referencia");
-
-  const producto = await prisma.producto.findFirst({
-    where: { referencia: productKey },
-    select: { id: true },
-  });
-
-  if (!producto) throw new Error(`No existe el producto: ${productKey}`);
-
-  const variante = await prisma.variante.findFirst({
-    where: { productoId: producto.id, referencia },
-    select: { id: true },
-  });
-
-  if (!variante) throw new Error(`No existe la combinación: ${productKey} / ${referencia}`);
-
-  await prisma.variante.delete({ where: { id: variante.id } });
+  const result = {
+    ok: counts.failed === 0,
+    imported: counts.created + counts.updated + counts.deleted + counts.unchanged,
+    created: counts.created,
+    updated: counts.updated,
+    deleted: counts.deleted,
+    unchanged: counts.unchanged,
+    skipped: counts.skipped,
+    failed: counts.failed,
+  };
+  completeImportJob(jobId, result);
+  return result;
 }
 
 async function runImportJob(jobId: string) {
@@ -1188,6 +1173,8 @@ async function runImportJob(jobId: string) {
 
     if (!job) throw new Error("No se encontró el trabajo de importación");
     if (!payload) throw new Error("No se encontró el payload de importación");
+
+    if (payload.tipo === "combinaciones") return await runCombinacionesJob(jobId);
 
     const { tipo, rows, sourceRows } = payload;
     const mode = payload.mode === "validate" ? "validate" : "import";
@@ -1209,10 +1196,9 @@ async function runImportJob(jobId: string) {
     let created = job.counts.created;
     let updated = job.counts.updated;
     let deleted = job.counts.deleted;
-    let skipped = job.counts.skipped;
+    const skipped = job.counts.skipped;
     let failed = job.counts.failed;
     const clienteNifCache = new Map<string, string>();
-    const productosYaProcesados = new Set<number>();
 
     for (let i = startIndex; i < rows.length; i += 1) {
       const liveJob = getImportJob(jobId);
@@ -1243,18 +1229,13 @@ async function runImportJob(jobId: string) {
       try {
         const validationErrors = await validateImportRow(tipo, row, accion);
         if (validationErrors.length > 0) {
-          const skippedCombination = isMissingProductCombinationWarning(tipo, accion, validationErrors);
           appendImportJobError(jobId, {
             row: i + 1,
             error: validationErrors.join(" · "),
             data: sanitizeRowForReport(row),
             sourceRow: sanitizeRowForReport(sourceRow),
           });
-          if (skippedCombination) {
-            skipped += 1;
-          } else {
-            failed += 1;
-          }
+          failed += 1;
           updateImportJob(jobId, {
             counts: {
               created,
@@ -1290,14 +1271,6 @@ async function runImportJob(jobId: string) {
             await upsertProducto(row);
             if (existing) updated += 1;
             else created += 1;
-          }
-        } else if (tipo === "combinaciones") {
-          if (accion === "delete") {
-            await deleteCombinacion(row);
-            deleted += 1;
-          } else {
-            await upsertCombinacion(row, productosYaProcesados);
-            created += 1;
           }
         } else {
           if (accion === "delete") {
