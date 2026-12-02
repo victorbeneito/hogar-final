@@ -1,4 +1,5 @@
 import { anadirAlCarrito, itemDesdeCarrito, quitarDelCarrito } from '@/lib/analytics';
+import { getGuestCheckout } from '@/lib/guestCheckout';
 
 const CART_STORAGE_KEY = 'cart';
 const CART_SESSION_KEY = 'cart_session_id';
@@ -49,16 +50,29 @@ const syncCart = (cart: CartItem[]) => {
     return sum + price * item.cantidad;
   }, 0);
 
+  // Con sesión iniciada, el servidor saca el cliente del token (nunca de un id en
+  // el body). Sin cuenta, si el invitado ya rellenó sus datos en el checkout, se
+  // manda su contacto para que el carrito no quede anónimo en el panel.
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const token = localStorage.getItem('cliente_token')?.replace(/['"]+/g, '').trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const invitado = getGuestCheckout();
+  const contacto = invitado
+    ? { email: invitado.email, nombre: invitado.nombre, apellidos: invitado.apellidos, telefono: invitado.telefono }
+    : null;
+
   void fetch('/api/carritos', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
+    headers,
     body: JSON.stringify({
       sessionId,
       items: cart,
       total,
+      contacto,
     }),
+  }).catch(() => {
+    // La copia en BD es solo para el panel: si falla, el carrito del cliente sigue intacto.
   });
 };
 

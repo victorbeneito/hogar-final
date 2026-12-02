@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { useClienteAuth } from "@/context/ClienteAuthContext";
-import { getCart } from "@/lib/cartService";
+import { getCart, syncCartSnapshot } from "@/lib/cartService";
 import {
   EMAIL_REGEX,
   getGuestCheckout,
@@ -131,6 +131,9 @@ export default function CheckoutInvitadoPage() {
       }
 
       setGuestCheckout(datos);
+      // Vuelve a guardar el carrito, ahora con el contacto: si abandona en el
+      // envío o en el pago, el panel ya sabe de quién es.
+      syncCartSnapshot(getCart());
       router.push("/checkout/envio");
     } catch {
       setError("Error de conexión. Inténtalo de nuevo.");

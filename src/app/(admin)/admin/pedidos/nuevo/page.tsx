@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 
 type LineaPedido = {
@@ -8,6 +8,11 @@ type LineaPedido = {
   varianteInfo: string;
   cantidad: number;
   precioUnitario: number;
+  // Solo en líneas que vienen de un carrito: enlazan la línea con el producto y la
+  // combinación, para que el pedido descuente stock de donde toca.
+  productoId?: number | null;
+  varianteId?: number | null;
+  referencia?: string | null;
 };
 
 type ClienteForm = {
@@ -107,6 +112,75 @@ export default function NuevoPedidoPage() {
   const [envioCoste, setEnvioCoste] = useState(0);
   const [descuento, setDescuento] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [carritoOrigen, setCarritoOrigen] = useState<number | null>(null);
+
+  // "Pasar a pedido" desde /admin/carritos/[id] llega con ?carrito=ID. Se lee de
+  // window.location y no con useSearchParams para no tener que envolver la página
+  // en Suspense.
+  useEffect(() => {
+    const id = Number(new URLSearchParams(window.location.search).get("carrito"));
+    if (!Number.isInteger(id) || id <= 0) return;
+
+    void (async () => {
+      try {
+        const res = await fetch(`/api/carritos/${id}`);
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || "No se ha podido cargar el carrito");
+        const carrito = data.carrito;
+
+        if (carrito.pedido) {
+          alert(`Este carrito ya es el pedido ${carrito.pedido.numeroPedido}.`);
+          return;
+        }
+
+        const lineasCarrito: LineaPedido[] = (carrito.items || []).map((item: any) => ({
+          nombre: item.nombre,
+          varianteInfo: item.opciones || "",
+          cantidad: item.cantidad,
+          precioUnitario: item.precio,
+          productoId: item.productoId,
+          varianteId: item.varianteIdResuelta ?? null,
+          referencia: item.producto?.referencia ?? null,
+        }));
+        if (lineasCarrito.length > 0) setLineas(lineasCarrito);
+
+        const c = carrito.cliente;
+        const datos: ClienteForm | null = c
+          ? {
+              ...emptyCliente,
+              nombre: c.nombreSolo || c.nombre || "",
+              apellidos: c.apellidos || "",
+              email: c.email || "",
+              telefono: c.telefono || "",
+              nif: c.nif || "",
+              empresa: c.empresa || "",
+              direccion: c.direccion || "",
+              direccionComplementaria: c.direccionComplementaria || "",
+              codigoPostal: c.codigoPostal || "",
+              ciudad: c.ciudad || "",
+              provincia: c.provincia || "",
+              pais: c.pais || "España",
+            }
+          : carrito.contacto
+            ? {
+                ...emptyCliente,
+                nombre: carrito.contacto.nombre || "",
+                email: carrito.contacto.email || "",
+                telefono: carrito.contacto.telefono || "",
+              }
+            : null;
+        if (datos) {
+          setCliente(datos);
+          setFacturacion(datos);
+        }
+
+        setNotas(`Pedido creado desde el carrito #${id}.`);
+        setCarritoOrigen(id);
+      } catch (error: any) {
+        alert(error.message || "No se ha podido cargar el carrito");
+      }
+    })();
+  }, []);
 
   const subtotal = useMemo(
     () => lineas.reduce((acc, item) => acc + Number(item.cantidad || 0) * Number(item.precioUnitario || 0), 0),
@@ -160,6 +234,7 @@ export default function NuevoPedidoPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           origen: "admin-manual",
+          carritoId: carritoOrigen,
           cliente: {
             ...cliente,
             facturacion: facturacion,
@@ -201,6 +276,11 @@ export default function NuevoPedidoPage() {
         <div className="mb-6 flex flex-col gap-2">
           <p className="text-sm text-gray-500">Pedidos</p>
           <h1 className="text-3xl md:text-4xl font-bold text-[#4A4A4A]">Nuevo pedido</h1>
+          {carritoOrigen && (
+            <p className="text-sm text-gray-600">
+              Datos cargados del carrito #{carritoOrigen}. Revisa precios, envío y datos del cliente antes de crear el pedido.
+            </p>
+          )}
         </div>
 
         <div className="rounded-3xl border border-[#6BAEC9]/10 bg-white shadow-xl">
@@ -334,6 +414,12 @@ export default function NuevoPedidoPage() {
               <div className="space-y-3">
                 {lineas.map((linea, index) => (
                   <div key={index} className="grid gap-3 rounded-2xl border border-gray-200 bg-white p-4 md:grid-cols-[2fr_1.2fr_0.7fr_0.9fr_auto]">
+                    {linea.productoId && (
+                      <p className="text-xs text-gray-500 md:col-span-5 -mb-1">
+                        Enlazada al producto ref. {linea.referencia || linea.productoId}
+                        {linea.varianteId ? " y su combinación (descuenta stock de la variante)" : " sin combinación"}
+                      </p>
+                    )}
                     <Field label="Producto" value={linea.nombre} onChange={(v) => updateLinea(index, "nombre", v)} />
                     <Field label="Variante" value={linea.varianteInfo} onChange={(v) => updateLinea(index, "varianteInfo", v)} />
                     <Field label="Cant." type="number" value={String(linea.cantidad)} onChange={(v) => updateLinea(index, "cantidad", v)} />

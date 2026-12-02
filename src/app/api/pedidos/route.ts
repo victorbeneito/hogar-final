@@ -344,6 +344,13 @@ export async function POST(req: Request) {
 
   try {
     const body = await req.json();
+
+    // Un pedido "admin-manual" se salta el recálculo de precios y acepta el estado de
+    // pago que le llegue. Hasta el 2026-12-02 bastaba con escribir ese origen en el
+    // body para conseguirlo; ahora exige sesión de administrador con permiso de edición.
+    if (body.origen === "admin-manual" && !canEdit(nextReq)) {
+      return NextResponse.json({ ok: false, error: "No tienes permiso para crear pedidos" }, { status: 403 });
+    }
     console.log("📦 Body recibido:", JSON.stringify(body, null, 2));
     const carritoSessionId = typeof body.carritoSessionId === "string" ? body.carritoSessionId.trim() : "";
 
@@ -508,16 +515,25 @@ export async function POST(req: Request) {
         if (p.tamanoSeleccionado) partes.push(`Tamaño : ${p.tamanoSeleccionado}`);
         if (p.colorSeleccionado)  partes.push(`Color : ${p.colorSeleccionado}`);
         if (p.tiradorSeleccionado) partes.push(`Tirador : ${p.tiradorSeleccionado}`);
-        const varianteInfo = p.varianteInfo ?? p.atributo ?? (partes.length > 0 ? partes.join("- ") : null);
-        // Incluir la variante en el nombre para compatibilidad con datos históricos
-        const nombreCompleto = partes.length > 0 ? `${p.nombre} - ${partes.join("- ")}` : p.nombre;
+        const varianteInfo = p.varianteInfo || p.atributo || (partes.length > 0 ? partes.join("- ") : null);
+        // Incluir la variante en el nombre, como hace el checkout: el nombre de la línea
+        // es lo que sale en factura y correos.
+        const sufijo = partes.length > 0 ? partes.join("- ") : String(p.varianteInfo || "").trim();
+        const nombreCompleto =
+          sufijo && !String(p.nombre).includes(sufijo) ? `${p.nombre} - ${sufijo}` : p.nombre;
+        // La pantalla de nuevo pedido manda precioUnitario; antes solo se leía
+        // precioFinal/precio y la línea se guardaba con NaN.
+        const precio = Number(p.precioUnitario ?? p.precioFinal ?? p.precio ?? 0);
+        const cantidad = Number(p.cantidad) || 0;
+        const productoIdRef = Number(p.productoId ?? p.id);
+        const varianteIdRef = Number(p.varianteId);
         return {
           nombre: nombreCompleto,
-          cantidad: p.cantidad,
-          precioUnitario: parseFloat(p.precioFinal ?? p.precio),
-          subtotal: parseFloat(p.precioFinal ?? p.precio) * p.cantidad,
-          productoIdRef: p.id,
-          varianteIdRef: p.varianteId ?? null,
+          cantidad,
+          precioUnitario: Number.isFinite(precio) ? precio : 0,
+          subtotal: (Number.isFinite(precio) ? precio : 0) * cantidad,
+          productoIdRef: Number.isInteger(productoIdRef) && productoIdRef > 0 ? productoIdRef : null,
+          varianteIdRef: Number.isInteger(varianteIdRef) && varianteIdRef > 0 ? varianteIdRef : null,
           varianteInfo,
         };
       });
@@ -634,7 +650,9 @@ export async function POST(req: Request) {
               : parseFloat(String(body.metodoEnvio?.coste || body.envioMetodo?.coste || 0)),
             pagoMetodo: metodoPagoStr,
             pagoRecargo: totales ? totales.recargoPago : parseFloat(String(body.pagoRecargo || 0)),
-            estadoPago: body.estadoPago || "PENDIENTE",
+            // Solo el admin decide el estado de pago al crear; un pedido de la tienda
+            // nace PENDIENTE y lo marcan pagado las notificaciones de Redsys/PayPal.
+            estadoPago: esPedidoManualAdmin ? body.estadoPago || "PENDIENTE" : "PENDIENTE",
             subtotal: totales ? totales.subtotal : parseFloat(body.subtotal || 0),
             descuento: totales
               ? totales.descuento
@@ -707,7 +725,7 @@ export async function POST(req: Request) {
       // Los estores digitales quedan fuera: se fabrican bajo pedido y su stock es
       // un número decorativo. Ver src/lib/stock.ts.
       const idsDeLineas = [
-        ...new Set(
+        ...new Set<number>(
           productosParaInsertar
             .map((l: any) => l.productoIdRef)
             .filter((id: any): id is number => typeof id === "number")
@@ -736,6 +754,30 @@ export async function POST(req: Request) {
 
       return pedido;
     });
+
+    // Enlazar el carrito guardado con su pedido. Sin esto, todas las compras
+    // terminadas salían en Carritos como "abandonado". Va fuera de la transacción y
+    // con try/catch: un fallo aquí no puede tumbar un pedido ya creado.
+    // - Tienda: el carrito de la sesión del navegador (carritoSessionId).
+    // - Admin: el carrito que se está pasando a pedido (body.carritoId).
+    const carritoIdManual = esPedidoManualAdmin ? Number(body.carritoId) : NaN;
+    const carritoAEnlazar =
+      carritoExistente?.id ?? (Number.isInteger(carritoIdManual) && carritoIdManual > 0 ? carritoIdManual : null);
+    if (carritoAEnlazar) {
+      try {
+        // pedido.carritoId es único. Si el cliente reintenta tras un pago fallido, el
+        // carrito ya apunta al pedido anterior (sin pagar): pasa al nuevo.
+        await prisma.$transaction([
+          prisma.pedido.updateMany({
+            where: { carritoId: carritoAEnlazar, NOT: { id: result.id } },
+            data: { carritoId: null },
+          }),
+          prisma.pedido.update({ where: { id: result.id }, data: { carritoId: carritoAEnlazar } }),
+        ]);
+      } catch (err: any) {
+        console.error("⚠️ No se pudo enlazar el carrito", carritoAEnlazar, "con el pedido", result.id, err?.message);
+      }
+    }
 
     // Insertar estado inicial en historial
     try {

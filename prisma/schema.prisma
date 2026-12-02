@@ -57,6 +57,11 @@ model carritocompra {
   sessionId   String?       @unique(map: "CarritoCompra_sessionId_key")
   clienteId   Int?
   total       Float         @default(0)
+  // Contacto que el invitado escribe en el checkout. Un visitante que no llega
+  // a ese paso sigue siendo anónimo; el cliente con cuenta va por clienteId.
+  email       String?
+  nombre      String?
+  telefono    String?
   createdAt   DateTime      @default(now())
   updatedAt   DateTime
   carritoitem carritoitem[]
@@ -74,7 +79,13 @@ model carritoitem {
   nombre        String
   precio        Float
   cantidad      Int
-  imagen        String?
+  imagen        String?       @db.Text
+  // Lo que el cliente eligió en la ficha. Sin esto la línea no dice qué medida
+  // ni qué tirador quería, que es justo lo que hace falta para pasarla a pedido.
+  tamano        String?
+  color         String?
+  tirador       String?
+  atributo      String?
   carritocompra carritocompra @relation(fields: [carritoId], references: [id], onDelete: Cascade, map: "CarritoItem_carritoId_fkey")
 
   @@index([carritoId], map: "CarritoItem_carritoId_idx")
